@@ -1,14 +1,67 @@
 using Npgsql;
+using System.ComponentModel.DataAnnotations;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SupportNonNullableReferenceTypes();
+});
+
+// limit żądań (429 TOO_MANY_REQUESTS)
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, token) =>
+    {
+        context.HttpContext.Response.Headers.RetryAfter = "60";
+        context.HttpContext.Response.ContentType = "application/json";
+        await context.HttpContext.Response.WriteAsJsonAsync(new
+        {
+            code = "TOO_MANY_REQUESTS",
+            error = "Przekroczono limit żądań. Spróbuj ponownie za chwilę."
+        }, token);
+    };
+
+    options.AddPolicy("public-get", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 60,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            }));
+});
+
 var app = builder.Build();
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+app.UseRateLimiter();
+
+// obsługa niepoprawnej składni JSON lub błędnego typu pola w body (400 INVALID_JSON)
+app.Use(async (context, next) =>
+{
+    try
+    {
+        await next();
+    }
+    catch (BadHttpRequestException)
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsJsonAsync(new
+        {
+            code = "INVALID_JSON",
+            error = "Niepoprawna składnia JSON lub niezgodny typ pola w ciele żądania."
+        });
+    }
+});
 
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 
@@ -18,47 +71,56 @@ app.MapGet("/", () => "Serwer Masu Masu SPA działa.").ExcludeFromDescription();
 
 app.MapGet("/api/services", async () =>
 {
-    // nawiązanie połączenia z bazą danych
-    await using var connection = new NpgsqlConnection(connectionString);
-    await connection.OpenAsync();
+    try{
+        // nawiązanie połączenia z bazą danych
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
 
-    // zapytanie sql
-    var sql = @"
-        SELECT 
-            s.id, 
-            s.name, 
-            s.duration_minutes, 
-            s.price_gr, 
-            s.icon, 
-            s.description,
-            COALESCE((SELECT array_agg(employee_id) FROM service_employees WHERE service_id = s.id), '{}') as therapists,
-            COALESCE((SELECT array_agg(room_id) FROM service_rooms WHERE service_id = s.id), '{}') as rooms
-        FROM services s
-        ORDER BY s.id";
-    await using var command = new NpgsqlCommand(sql, connection);
-    await using var reader = await command.ExecuteReaderAsync();
+        // zapytanie sql
+        var sql = @"
+            SELECT 
+                s.id, 
+                s.name, 
+                s.duration_minutes, 
+                s.price_gr, 
+                s.description,
+                COALESCE((SELECT array_agg(employee_id) FROM service_employees WHERE service_id = s.id), '{}') as therapists,
+                COALESCE((SELECT array_agg(room_id) FROM service_rooms WHERE service_id = s.id), '{}') as rooms
+            FROM services s
+            ORDER BY s.id";
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync();
 
-    var servicesList = new List<object>();
+        var servicesList = new List<object>();
 
-    // czytanie wyników
-    while (await reader.ReadAsync())
-    {
-        var priceGr = reader.GetInt32(3);
-        servicesList.Add(new
+        // czytanie wyników
+        while (await reader.ReadAsync())
         {
-            id = reader.GetInt32(0),
-            name = reader.GetString(1),
-            duration = reader.GetInt32(2),
-            price = priceGr / 100m, 
-            icon = reader.IsDBNull(4) ? "🌿" : reader.GetString(4),
-            description = reader.IsDBNull(5) ? "" : reader.GetString(5),
-            therapists = reader.GetFieldValue<int[]>(6),
-            rooms = reader.GetFieldValue<int[]>(7)
-        });
-    }
+            var priceGr = reader.GetInt32(3);
+            servicesList.Add(new
+            {
+                id = reader.GetInt32(0),
+                name = reader.GetString(1),
+                duration = reader.GetInt32(2),
+                price = priceGr / 100m, 
+                description = reader.IsDBNull(4) ? "" : reader.GetString(4),
+                therapists = reader.GetFieldValue<int[]>(5),
+                rooms = reader.GetFieldValue<int[]>(6)
+            });
+        }
 
     return Results.Ok(servicesList);
-});
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine(ex);
+        return Results.Json(
+            new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+            statusCode: StatusCodes.Status500InternalServerError
+        );
+    }
+ 
+}).RequireRateLimiting("public-get");
 
 //testowy endpoint do dodawania nowej usługi
 
@@ -66,7 +128,7 @@ app.MapPost("/api/services", async (ServiceRequest req) =>
 {
     var validationError = ValidateService(req);
     if (validationError is not null)
-        return Results.BadRequest(new { error = validationError });
+        return Results.BadRequest(new { code = "VALIDATION_ERROR", error = validationError });
     
     await using var connection = new NpgsqlConnection(connectionString);
     await connection.OpenAsync();
@@ -77,8 +139,8 @@ app.MapPost("/api/services", async (ServiceRequest req) =>
     {
         // sql
         var insertServiceSql = @"
-            INSERT INTO services (name, duration_minutes, price_gr, icon, description)
-            VALUES (@name, @duration, @priceGr, @icon, @description)
+            INSERT INTO services (name, duration_minutes, price_gr, description)
+            VALUES (@name, @duration, @priceGr, @description)
             RETURNING id";
 
         int newServiceId;
@@ -90,8 +152,6 @@ app.MapPost("/api/services", async (ServiceRequest req) =>
             cmd.Parameters.AddWithValue("duration", req.Duration);
             // cena - obowiązkowe (zamiana złotówek na grosze)
             cmd.Parameters.AddWithValue("priceGr", (int)Math.Round(req.Price * 100));
-            // ikona - opcjonalne
-            cmd.Parameters.AddWithValue("icon", string.IsNullOrWhiteSpace(req.Icon) ? "🌿" : req.Icon);
             // opis bez limitu długości - opcjonalne
             cmd.Parameters.AddWithValue("description", req.Description ?? "");
 
@@ -128,13 +188,16 @@ app.MapPost("/api/services", async (ServiceRequest req) =>
     catch (PostgresException ex) when (ex.SqlState == "23503")
     {
         await transaction.RollbackAsync();
-        return Results.BadRequest(new { error = "Wybrany masażysta lub gabinet nie istnieje." });
+        return Results.BadRequest(new { code = "INVALID_REFERENCE", error = "Wybrany masażysta lub gabinet nie istnieje." });
     }
     catch (Exception ex)
     {
         await transaction.RollbackAsync();
         Console.WriteLine(ex);
-        return Results.Problem("Wystąpił nieoczekiwany błąd serwera.");
+        return Results.Json(
+            new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+            statusCode: StatusCodes.Status500InternalServerError
+        );
     }
 });
 
@@ -144,7 +207,7 @@ app.MapPut("/api/services/{id:int}", async (int id, ServiceRequest req) =>
 {
     var validationError = ValidateService(req);
     if (validationError is not null)
-        return Results.BadRequest(new { error = validationError });
+        return Results.BadRequest(new { code = "VALIDATION_ERROR", error = validationError });
     
     await using var connection = new NpgsqlConnection(connectionString);
     await connection.OpenAsync();
@@ -159,7 +222,6 @@ app.MapPut("/api/services/{id:int}", async (int id, ServiceRequest req) =>
             SET name = @name,
                 duration_minutes = @duration,
                 price_gr = @priceGr,
-                icon = @icon,
                 description = @description
             WHERE id = @id";
 
@@ -169,7 +231,6 @@ app.MapPut("/api/services/{id:int}", async (int id, ServiceRequest req) =>
             cmd.Parameters.AddWithValue("name", req.Name);
             cmd.Parameters.AddWithValue("duration", req.Duration);
             cmd.Parameters.AddWithValue("priceGr", (int)Math.Round(req.Price * 100));
-            cmd.Parameters.AddWithValue("icon", string.IsNullOrWhiteSpace(req.Icon) ? "🌿" : req.Icon);
             cmd.Parameters.AddWithValue("description", req.Description ?? "");
 
             // sprawdzenie, czy taka usługa w ogóle istniała w bazie
@@ -177,7 +238,7 @@ app.MapPut("/api/services/{id:int}", async (int id, ServiceRequest req) =>
             if (rowsAffected == 0)
             {
                 await transaction.RollbackAsync();
-                return Results.NotFound(new { error = $"Usługa o ID {id} nie istnieje." });
+                return Results.NotFound(new { code = "SERVICE_NOT_FOUND", error = $"Usługa o ID {id} nie istnieje." });
             }
         }
 
@@ -218,13 +279,16 @@ app.MapPut("/api/services/{id:int}", async (int id, ServiceRequest req) =>
     catch (PostgresException ex) when (ex.SqlState == "23503")
     {
         await transaction.RollbackAsync();
-        return Results.BadRequest(new { error = "Wybrany masażysta lub gabinet nie istnieje." });
+        return Results.BadRequest(new { code = "INVALID_REFERENCE", error = "Wybrany masażysta lub gabinet nie istnieje." });
     }
     catch (Exception ex)
     {
         await transaction.RollbackAsync();
         Console.WriteLine(ex);
-        return Results.Problem("Wystąpił nieoczekiwany błąd serwera.");
+        return Results.Json(
+            new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+            statusCode: StatusCodes.Status500InternalServerError
+        );
     }
 });
 
@@ -251,11 +315,10 @@ static string? ValidateService(ServiceRequest req)
 }
 
 record ServiceRequest(
-    string Name,
-    int Duration,
-    decimal Price,
-    string? Icon,
+    [property: Required, MaxLength(100)] string Name,
+    [property: Required, Range(1, int.MaxValue)] int Duration,
+    [property: Required, Range(0, double.MaxValue)] decimal Price,
     string? Description,
-    int[] Therapists,
-    int[] Rooms
+    [property: Required, MinLength(1)] int[] Therapists,
+    [property: Required, MinLength(1)] int[] Rooms
 );

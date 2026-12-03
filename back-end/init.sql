@@ -5,7 +5,6 @@ CREATE TABLE services (
     name VARCHAR(100) NOT NULL,
     duration_minutes INT NOT NULL,
     price_gr INT NOT NULL,
-    icon VARCHAR(20),
     description TEXT
 );
 
@@ -60,10 +59,10 @@ CREATE TABLE employee_off_days (
 -- DANE TESTOWE (Seeding)
 
 -- Dodanie 3 usług
-INSERT INTO services (name, duration_minutes, price_gr, icon, description) VALUES
-('Masaż relaksacyjny', 60, 18000, '🌿', 'Klasyczny masaż zmniejszający napięcie mięśniowe.'),
-('Masaż gorącymi kamieniami', 90, 26000, '🪨', 'Głęboko relaksujący zabieg z użyciem rozgrzanych bazaltów.'),
-('Masaż tajski', 120, 30000, '🎋', 'Intensywny masaż łączący akupresurę z elementami jogi pasywnej.');
+INSERT INTO services (name, duration_minutes, price_gr, description) VALUES
+('Masaż relaksacyjny', 60, 18000, 'Klasyczny masaż zmniejszający napięcie mięśniowe.'),
+('Masaż gorącymi kamieniami', 90, 26000, 'Głęboko relaksujący zabieg z użyciem rozgrzanych bazaltów.'),
+('Masaż tajski', 120, 30000, 'Intensywny masaż łączący akupresurę z elementami jogi pasywnej.');
 
 -- Dodanie 3 gabinetów
 INSERT INTO rooms (name, description) VALUES
