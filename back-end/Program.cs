@@ -2,12 +2,15 @@ using Npgsql;
 using System.ComponentModel.DataAnnotations;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.OpenApi;
+using Swashbuckle.AspNetCore.SwaggerGen;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
     options.SupportNonNullableReferenceTypes();
+    options.SchemaFilter<ServiceRequestSchemaFilter>();
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)
@@ -304,8 +307,10 @@ static string? ValidateService(ServiceRequest req)
         return "Nazwa usługi może mieć maksymalnie 100 znaków.";
     if (req.Price < 0)
         return "Cena nie może być ujemna.";
-    if (req.Duration <= 0)
-        return "Czas trwania musi być większy od zera.";
+    if (req.Duration < 15 || req.Duration > 240)
+        return "Czas trwania musi mieścić się w przedziale od 15 do 240 minut.";
+    if (req.Duration % 15 != 0)
+        return "Czas trwania musi być wielokrotnością 15 minut.";
     if (req.Therapists is null || req.Therapists.Length == 0)
         return "Wybierz przynajmniej jednego masażystę.";
     if (req.Rooms is null || req.Rooms.Length == 0)
@@ -316,9 +321,24 @@ static string? ValidateService(ServiceRequest req)
 
 record ServiceRequest(
     [property: Required, MaxLength(100)] string Name,
-    [property: Required, Range(1, int.MaxValue)] int Duration,
+    [property: Required, Range(15, 240)] int Duration,
     [property: Required, Range(0, double.MaxValue)] decimal Price,
     string? Description,
     [property: Required, MinLength(1)] int[] Therapists,
     [property: Required, MinLength(1)] int[] Rooms
 );
+
+class ServiceRequestSchemaFilter : ISchemaFilter
+{
+    public void Apply(IOpenApiSchema schema, SchemaFilterContext context)
+    {
+        if (context.Type == typeof(ServiceRequest) &&
+            schema.Properties is not null &&
+            schema.Properties.TryGetValue("duration", out var prop) &&
+            prop is OpenApiSchema duration)
+        {
+            duration.MultipleOf = 15;
+            duration.Description = "Czas trwania w minutach (wielokrotność 15).";
+        }
+    }
+}
