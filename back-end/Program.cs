@@ -9,6 +9,8 @@ builder.Services.AddSwaggerGen(options =>
 {
     options.SupportNonNullableReferenceTypes();
     options.SchemaFilter<ServiceRequestSchemaFilter>();
+    options.SchemaFilter<RoomClosureRequestSchemaFilter>();
+    options.ParameterFilter<DateParameterFilter>();
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)
@@ -69,6 +71,7 @@ app.Use(async (context, next) =>
 app.MapGet("/", () => "Serwer Masu Masu SPA działa.").ExcludeFromDescription();
 
 app.MapServicesEndpoints();
+app.MapRoomsEndpoints();
 
 app.Run();
 
