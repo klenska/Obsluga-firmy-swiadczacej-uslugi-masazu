@@ -176,8 +176,8 @@ public static class EmployeesEndpoints{
         if (breakFrom < from || breakTo > to)
             return "Przerwa musi mieścić się w godzinach pracy.";
 
-        if (req.Days is null || req.Days.Length == 0)
-            return "Wybierz przynajmniej jeden dzień pracy (0–6, gdzie 0 = niedziela).";
+        if (req.Days is null)
+            return "Pole 'days' jest wymagane (może być pustą tablicą []).";
         if (req.Days.Any(d => d < 0 || d > 6))
             return "Dni tygodnia muszą być liczbami z zakresu 0–6 (0 = niedziela, 6 = sobota).";
 
