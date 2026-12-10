@@ -1,3 +1,5 @@
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
 -- GŁÓWNE TABELE (Zasoby)
 
 CREATE TABLE services (
@@ -56,6 +58,62 @@ CREATE TABLE employee_off_days (
     PRIMARY KEY (employee_id, off_date)
 );
 
+-- KLIENCI
+
+CREATE TABLE clients (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    email VARCHAR(255) UNIQUE,
+    phone VARCHAR(30),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT clients_contact_check CHECK (email IS NOT NULL OR phone IS NOT NULL)
+);
+
+-- REZERWACJE
+
+CREATE TABLE reservations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    service_id INT NOT NULL REFERENCES services(id),
+    employee_id INT NOT NULL REFERENCES employees(id),
+    room_id INT NOT NULL REFERENCES rooms(id),
+    client_id INT NOT NULL REFERENCES clients(id),
+    reservation_date DATE NOT NULL,
+    start_time TIME NOT NULL,
+    duration_minutes INT NOT NULL CHECK (duration_minutes > 0),
+    time_range TSRANGE GENERATED ALWAYS AS (
+        tsrange(
+            reservation_date + start_time,
+            reservation_date + start_time + make_interval(mins => duration_minutes)
+        )
+    ) STORED,
+    price_gr INT NOT NULL CHECK (price_gr >= 0),
+    discount_gr INT NOT NULL DEFAULT 0 CHECK (discount_gr >= 0 AND discount_gr <= price_gr),
+    status VARCHAR(20) NOT NULL DEFAULT 'confirmed'
+        CHECK (status IN ('confirmed', 'completed', 'cancelled', 'no_show')),
+    source VARCHAR(20) NOT NULL DEFAULT 'web'
+    CHECK (source IN ('web', 'reception', 'B', 'C', 'D')),
+    external_ref VARCHAR(64),
+    voucher_code VARCHAR(50),
+    voucher_settlement VARCHAR(20)
+        CHECK (voucher_settlement IS NULL OR voucher_settlement IN ('PENDING', 'SETTLED', 'REJECTED')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    -- Idempotencja dla partnerów (dla rezerwacji z web i reception external_ref jest NULL)
+    CONSTRAINT reservations_partner_ref_unique UNIQUE (source, external_ref),
+
+    -- Blokada podwójnej rezerwacji masażysty w tym samym przedziale czasu
+    CONSTRAINT no_employee_overlap EXCLUDE USING gist (
+        employee_id WITH =,
+        time_range WITH &&
+    ) WHERE (status <> 'cancelled'),
+
+    -- Blokada podwójnej rezerwacji gabinetu w tym samym przedziale czasu
+    CONSTRAINT no_room_overlap EXCLUDE USING gist (
+        room_id WITH =,
+        time_range WITH &&
+    ) WHERE (status <> 'cancelled')
+);
+
 -- DANE TESTOWE (Seeding)
 
 -- Dodanie 3 usług
@@ -90,3 +148,23 @@ INSERT INTO service_rooms (service_id, room_id) VALUES
 INSERT INTO employee_work_days (employee_id, day_of_week) VALUES
 (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), -- Anna pracuje od poniedziałku do piątku
 (2, 2), (2, 3), (2, 4), (2, 5), (2, 6); -- Jan pracuje od wtorku do soboty
+
+-- Testowi klienci
+INSERT INTO clients (name, email, phone) VALUES
+('Katarzyna Wiśniewska', 'katarzyna.wisniewska@example.com', '+48 600 100 200'),
+('Marek Zieliński', 'marek.zielinski@example.com', NULL),
+('Ewa Dąbrowska', NULL, '+48 500 300 400');
+
+-- Przykładowe rezerwacje
+INSERT INTO reservations (
+    service_id, employee_id, room_id, client_id,
+    reservation_date, start_time, duration_minutes, price_gr, status, source
+) VALUES
+-- 1. Poniedziałek 14.12.2026, 10:00–11:00: Masaż relaksacyjny, Anna Kowalska, Gabinet Zen, Katarzyna Wiśniewska
+(1, 1, 1, 1, '2026-12-14', '10:00:00', 60, 18000, 'confirmed', 'web'),
+
+-- 2. Wtorek 15.12.2026, 14:00–15:30: Masaż gorącymi kamieniami, Anna Kowalska, Gabinet Lotos, Marek Zieliński
+(2, 1, 2, 2, '2026-12-15', '14:00:00', 90, 26000, 'confirmed', 'reception'),
+
+-- 3. Wtorek 15.12.2026, 17:00–19:00: Masaż tajski, Jan Nowak, Gabinet Bambus, Ewa Dąbrowska
+(3, 2, 3, 3, '2026-12-15', '17:00:00', 120, 30000, 'confirmed', 'web');
