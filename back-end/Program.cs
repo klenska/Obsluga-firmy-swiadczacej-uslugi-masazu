@@ -13,6 +13,7 @@ builder.Services.AddSwaggerGen(options =>
     options.SchemaFilter<RoomClosureRequestSchemaFilter>();
     options.ParameterFilter<DateParameterFilter>();
     options.ParameterFilter<RequiredParameterFilter>();
+    options.SchemaFilter<CreateReservationRequestSchemaFilter>();
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)
@@ -76,6 +77,7 @@ app.MapServicesEndpoints();
 app.MapEmployeesEndpoints();
 app.MapRoomsEndpoints();
 app.MapAvailabilityEndpoints();
+app.MapReservationsEndpoints();
 
 app.Run();
 
