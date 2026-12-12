@@ -12,6 +12,7 @@ builder.Services.AddSwaggerGen(options =>
     options.SchemaFilter<EmployeeScheduleRequestSchemaFilter>();
     options.SchemaFilter<RoomClosureRequestSchemaFilter>();
     options.ParameterFilter<DateParameterFilter>();
+    options.ParameterFilter<RequiredParameterFilter>();
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)
@@ -74,6 +75,7 @@ app.MapGet("/", () => "Serwer Masu Masu SPA działa.").ExcludeFromDescription();
 app.MapServicesEndpoints();
 app.MapEmployeesEndpoints();
 app.MapRoomsEndpoints();
+app.MapAvailabilityEndpoints();
 
 app.Run();
 
