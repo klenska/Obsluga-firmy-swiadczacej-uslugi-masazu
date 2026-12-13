@@ -14,6 +14,9 @@ builder.Services.AddSwaggerGen(options =>
     options.ParameterFilter<DateParameterFilter>();
     options.ParameterFilter<RequiredParameterFilter>();
     options.SchemaFilter<CreateReservationRequestSchemaFilter>();
+    options.SchemaFilter<RescheduleReservationRequestSchemaFilter>();
+    options.SchemaFilter<UpdateReservationStatusRequestSchemaFilter>();
+    options.ParameterFilter<ReservationsParameterFilter>();
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)

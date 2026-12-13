@@ -282,7 +282,441 @@ public static class ReservationsEndpoints
                 );
             }
         });
+
+        // ZT-02 GET /api/reservations - lista rezerwacji z filtrami
+        // TODO: dodać wymóg autoryzacji (client: własne, reception/owner: wszystkie)
+        group.MapGet("", async (string? date, int? clientId, string? status) =>
+        {
+            var validationError = ValidateListReservations(date, clientId, status, out var parsedDate, out var normalizedStatus);
+            if (validationError is not null)
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = validationError });
+
+            try
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+
+                var conditions = new List<string>();
+                await using var cmd = new NpgsqlCommand { Connection = connection };
+
+                if (parsedDate.HasValue)
+                {
+                    conditions.Add("reservation_date = @date");
+                    cmd.Parameters.AddWithValue("date", parsedDate.Value);
+                }
+
+                if (clientId.HasValue)
+                {
+                    conditions.Add("client_id = @clientId");
+                    cmd.Parameters.AddWithValue("clientId", clientId.Value);
+                }
+
+                if (normalizedStatus is not null)
+                {
+                    conditions.Add("status = @status");
+                    cmd.Parameters.AddWithValue("status", normalizedStatus);
+                }
+
+                var whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : "";
+                cmd.CommandText = $@"
+                    SELECT id, service_id, client_id, employee_id, room_id, reservation_date, start_time, status
+                    FROM reservations
+                    {whereClause}
+                    ORDER BY reservation_date, start_time, id";
+
+                var list = new List<object>();
+                await using var reader = await cmd.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    list.Add(new
+                    {
+                        id = reader.GetGuid(0),
+                        serviceId = reader.GetInt32(1),
+                        clientId = reader.GetInt32(2),
+                        employeeId = reader.GetInt32(3),
+                        roomId = reader.GetInt32(4),
+                        date = reader.GetFieldValue<DateOnly>(5).ToString("yyyy-MM-dd"),
+                        time = reader.GetFieldValue<TimeOnly>(6).ToString("HH:mm"),
+                        status = reader.GetString(7)
+                    });
+                }
+
+                return Results.Ok(list);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(ex);
+                return Results.Json(
+                    new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+                    statusCode: StatusCodes.Status500InternalServerError
+                );
+            }
+        });
+
+        // ZT-03 GET /api/reservations/{id} - szczegóły rezerwacji
+        // TODO: dodać wymóg autoryzacji (client: wyłącznie własna -> 403 FORBIDDEN_RESOURCE, reception/owner: wszystkie)
+        group.MapGet("/{id}", async (string id) =>
+        {
+            if (!Guid.TryParse(id, out var reservationId))
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Podany identyfikator rezerwacji jest nieprawidłowy." });
+
+            try
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+
+                var sql = @"
+                    SELECT
+                        id, status, service_id, client_id, employee_id, room_id,
+                        reservation_date, start_time, duration_minutes,
+                        price_gr, discount_gr, source, voucher_code, voucher_settlement
+                    FROM reservations
+                    WHERE id = @id";
+
+                await using var cmd = new NpgsqlCommand(sql, connection);
+                cmd.Parameters.AddWithValue("id", reservationId);
+                await using var reader = await cmd.ExecuteReaderAsync();
+
+                if (!await reader.ReadAsync())
+                    return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+
+                var priceGr = reader.GetInt32(9);
+                var discountGr = reader.GetInt32(10);
+
+                return Results.Ok(new
+                {
+                    id = reader.GetGuid(0),
+                    status = reader.GetString(1),
+                    serviceId = reader.GetInt32(2),
+                    clientId = reader.GetInt32(3),
+                    employeeId = reader.GetInt32(4),
+                    roomId = reader.GetInt32(5),
+                    date = reader.GetFieldValue<DateOnly>(6).ToString("yyyy-MM-dd"),
+                    time = reader.GetFieldValue<TimeOnly>(7).ToString("HH:mm"),
+                    duration = reader.GetInt32(8),
+                    price = priceGr / 100m,
+                    discount = discountGr / 100m,
+                    total = (priceGr - discountGr) / 100m,
+                    source = reader.GetString(11),
+                    voucherCode = reader.IsDBNull(12) ? null : reader.GetString(12),
+                    voucherSettlement = reader.IsDBNull(13) ? null : reader.GetString(13)
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(ex);
+                return Results.Json(
+                    new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+                    statusCode: StatusCodes.Status500InternalServerError
+                );
+            }
+        });
+
+        // ZT-04 PATCH /api/reservations/{id} - przełożenie wizyty
+        // TODO: dodać wymóg autoryzacji (rola reception)
+        group.MapPatch("/{id}", async (string id, RescheduleReservationRequest req) =>
+        {
+            if (!Guid.TryParse(id, out var reservationId))
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Podany identyfikator rezerwacji jest nieprawidłowy." });
+
+            var validationError = ValidateRescheduleReservation(req, out var parsedDate, out var parsedTime);
+            if (validationError is not null)
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = validationError });
+
+            try
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+
+                // pobranie aktualnych danych rezerwacji
+                string status, source;
+                int serviceId, clientId, currentEmployeeId, currentRoomId, durationMinutes, priceGr, discountGr;
+                string? voucherCode, voucherSettlement;
+
+                var selectSql = @"
+                    SELECT
+                        status, service_id, client_id, employee_id, room_id,
+                        duration_minutes, price_gr, discount_gr, source, voucher_code, voucher_settlement
+                    FROM reservations
+                    WHERE id = @id";
+
+                await using (var cmd = new NpgsqlCommand(selectSql, connection))
+                {
+                    cmd.Parameters.AddWithValue("id", reservationId);
+                    await using var reader = await cmd.ExecuteReaderAsync();
+
+                    if (!await reader.ReadAsync())
+                        return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+
+                    status = reader.GetString(0);
+                    serviceId = reader.GetInt32(1);
+                    clientId = reader.GetInt32(2);
+                    currentEmployeeId = reader.GetInt32(3);
+                    currentRoomId = reader.GetInt32(4);
+                    durationMinutes = reader.GetInt32(5);
+                    priceGr = reader.GetInt32(6);
+                    discountGr = reader.GetInt32(7);
+                    source = reader.GetString(8);
+                    voucherCode = reader.IsDBNull(9) ? null : reader.GetString(9);
+                    voucherSettlement = reader.IsDBNull(10) ? null : reader.GetString(10);
+                }
+
+                if (status != "confirmed")
+                    return Results.Conflict(new { code = "INVALID_STATE", error = "Można przełożyć wyłącznie potwierdzoną wizytę." });
+
+                // jeśli wskazano masażystę lub gabinet, sprawdzamy istnienie i uprawnienia do usługi
+                if (req.EmployeeId.HasValue)
+                {
+                    await using var empCmd = new NpgsqlCommand(@"
+                        SELECT
+                            EXISTS(SELECT 1 FROM employees WHERE id = @empId),
+                            EXISTS(SELECT 1 FROM service_employees WHERE service_id = @serviceId AND employee_id = @empId)", connection);
+                    empCmd.Parameters.AddWithValue("empId", req.EmployeeId.Value);
+                    empCmd.Parameters.AddWithValue("serviceId", serviceId);
+
+                    await using var r = await empCmd.ExecuteReaderAsync();
+                    await r.ReadAsync();
+                    if (!r.GetBoolean(0))
+                        return Results.BadRequest(new { code = "INVALID_REFERENCE", error = $"Masażysta o ID {req.EmployeeId.Value} nie istnieje." });
+                    if (!r.GetBoolean(1))
+                        return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Wybrany masażysta nie wykonuje tej usługi." });
+                }
+
+                if (req.RoomId.HasValue)
+                {
+                    await using var roomCmd = new NpgsqlCommand(@"
+                        SELECT
+                            EXISTS(SELECT 1 FROM rooms WHERE id = @roomId),
+                            EXISTS(SELECT 1 FROM service_rooms WHERE service_id = @serviceId AND room_id = @roomId)", connection);
+                    roomCmd.Parameters.AddWithValue("roomId", req.RoomId.Value);
+                    roomCmd.Parameters.AddWithValue("serviceId", serviceId);
+
+                    await using var r = await roomCmd.ExecuteReaderAsync();
+                    await r.ReadAsync();
+                    if (!r.GetBoolean(0))
+                        return Results.BadRequest(new { code = "INVALID_REFERENCE", error = $"Gabinet o ID {req.RoomId.Value} nie istnieje." });
+                    if (!r.GetBoolean(1))
+                        return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Wybrany gabinet nie obsługuje tej usługi." });
+                }
+
+                // dobór wolnej pary (masażysta, gabinet) z wykluczeniem samej przekładanej rezerwacji
+                var slotSql = @"
+                    SELECT e.id, rm.id
+                    FROM employees e
+                    JOIN service_employees se ON se.employee_id = e.id AND se.service_id = @serviceId
+                    JOIN employee_work_days wd ON wd.employee_id = e.id AND wd.day_of_week = @dayOfWeek
+                    CROSS JOIN rooms rm
+                    JOIN service_rooms sr ON sr.room_id = rm.id AND sr.service_id = @serviceId
+                    WHERE (@reqEmpId IS NULL OR e.id = @reqEmpId)
+                      AND (@reqRoomId IS NULL OR rm.id = @reqRoomId)
+                      AND e.shift_start <= @startTime
+                      AND (@date + @startTime + make_interval(mins => @duration)) <= (@date + e.shift_end)
+                      AND (
+                          e.break_start IS NULL OR e.break_end IS NULL
+                          OR (@date + @startTime + make_interval(mins => @duration)) <= (@date + e.break_start)
+                          OR (@date + @startTime) >= (@date + e.break_end)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM employee_off_days edo
+                          WHERE edo.employee_id = e.id AND edo.off_date = @date
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM rooms_closures rc
+                          WHERE rc.room_id = rm.id AND rc.closed_date = @date
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM reservations r
+                          WHERE r.id <> @reservationId
+                            AND r.status <> 'cancelled'
+                            AND r.reservation_date = @date
+                            AND (r.employee_id = e.id OR r.room_id = rm.id)
+                            AND (r.reservation_date + r.start_time) < (@date + @startTime + make_interval(mins => @duration))
+                            AND (r.reservation_date + r.start_time + make_interval(mins => r.duration_minutes)) > (@date + @startTime)
+                      )
+                    ORDER BY (e.id = @curEmpId) DESC, (rm.id = @curRoomId) DESC, e.id, rm.id
+                    LIMIT 1";
+
+                int assignedEmployeeId, assignedRoomId;
+                await using (var slotCmd = new NpgsqlCommand(slotSql, connection))
+                {
+                    slotCmd.Parameters.AddWithValue("serviceId", serviceId);
+                    slotCmd.Parameters.AddWithValue("dayOfWeek", (int)parsedDate.DayOfWeek);
+                    slotCmd.Parameters.Add(new NpgsqlParameter("reqEmpId", NpgsqlTypes.NpgsqlDbType.Integer)
+                    {
+                        Value = (object?)req.EmployeeId ?? DBNull.Value
+                    });
+                    slotCmd.Parameters.Add(new NpgsqlParameter("reqRoomId", NpgsqlTypes.NpgsqlDbType.Integer)
+                    {
+                        Value = (object?)req.RoomId ?? DBNull.Value
+                    });
+                    slotCmd.Parameters.AddWithValue("date", parsedDate);
+                    slotCmd.Parameters.AddWithValue("startTime", parsedTime);
+                    slotCmd.Parameters.AddWithValue("duration", durationMinutes);
+                    slotCmd.Parameters.AddWithValue("reservationId", reservationId);
+                    slotCmd.Parameters.AddWithValue("curEmpId", currentEmployeeId);
+                    slotCmd.Parameters.AddWithValue("curRoomId", currentRoomId);
+
+                    await using var slotReader = await slotCmd.ExecuteReaderAsync();
+                    if (!await slotReader.ReadAsync())
+                        return Results.Conflict(new { code = "SLOT_CONFLICT", error = "Wybrany termin nie jest dostępny." });
+
+                    assignedEmployeeId = slotReader.GetInt32(0);
+                    assignedRoomId = slotReader.GetInt32(1);
+                }
+
+                // aktualizacja rezerwacji
+                var updateSql = @"
+                    UPDATE reservations
+                    SET employee_id = @employeeId,
+                        room_id = @roomId,
+                        reservation_date = @date,
+                        start_time = @startTime
+                    WHERE id = @id";
+
+                await using (var updateCmd = new NpgsqlCommand(updateSql, connection))
+                {
+                    updateCmd.Parameters.AddWithValue("employeeId", assignedEmployeeId);
+                    updateCmd.Parameters.AddWithValue("roomId", assignedRoomId);
+                    updateCmd.Parameters.AddWithValue("date", parsedDate);
+                    updateCmd.Parameters.AddWithValue("startTime", parsedTime);
+                    updateCmd.Parameters.AddWithValue("id", reservationId);
+
+                    await updateCmd.ExecuteNonQueryAsync();
+                }
+
+                return Results.Ok(new
+                {
+                    id = reservationId,
+                    status,
+                    serviceId,
+                    clientId,
+                    employeeId = assignedEmployeeId,
+                    roomId = assignedRoomId,
+                    date = parsedDate.ToString("yyyy-MM-dd"),
+                    time = parsedTime.ToString("HH:mm"),
+                    duration = durationMinutes,
+                    price = priceGr / 100m,
+                    discount = discountGr / 100m,
+                    total = (priceGr - discountGr) / 100m,
+                    source,
+                    voucherCode,
+                    voucherSettlement
+                });
+            }
+            catch (PostgresException ex) when (ex.SqlState == "23P01")
+            {
+                return Results.Conflict(new { code = "SLOT_CONFLICT", error = "Wybrany termin został właśnie zajęty." });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(ex);
+                return Results.Json(
+                    new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+                    statusCode: StatusCodes.Status500InternalServerError
+                );
+            }
+        });
+
+        // ZT-05 DELETE /api/reservations/{id} - anulowanie rezerwacji
+        // TODO: dodać wymóg autoryzacji (client: własna i >= 24h przed -> 409 CANCELLATION_TOO_LATE, reception: bez limitu)
+        group.MapDelete("/{id}", async (string id) =>
+        {
+            if (!Guid.TryParse(id, out var reservationId))
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Podany identyfikator rezerwacji jest nieprawidłowy." });
+
+            try
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+
+                string? currentStatus;
+                await using (var cmd = new NpgsqlCommand("SELECT status FROM reservations WHERE id = @id", connection))
+                {
+                    cmd.Parameters.AddWithValue("id", reservationId);
+                    currentStatus = (await cmd.ExecuteScalarAsync()) as string;
+                }
+
+                if (currentStatus is null)
+                    return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+
+                if (currentStatus == "cancelled")
+                    return Results.Ok(new { id = reservationId, status = "cancelled" });
+
+                if (currentStatus != "confirmed")
+                    return Results.Conflict(new { code = "INVALID_STATE", error = "Nie można anulować wizyty, która została już wykonana lub oznaczona jako nieobecność." });
+
+                await using (var cmd = new NpgsqlCommand("UPDATE reservations SET status = 'cancelled' WHERE id = @id", connection))
+                {
+                    cmd.Parameters.AddWithValue("id", reservationId);
+                    await cmd.ExecuteNonQueryAsync();
+                }
+
+                return Results.Ok(new { id = reservationId, status = "cancelled" });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(ex);
+                return Results.Json(
+                    new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+                    statusCode: StatusCodes.Status500InternalServerError
+                );
+            }
+        });
+
+        // ZT-06 PUT /api/reservations/{id}/status - oznaczenie wizyty jako wykonanej lub nieobecności
+        // TODO: dodać wymóg autoryzacji (rola reception)
+        group.MapPut("/{id}/status", async (string id, UpdateReservationStatusRequest req) =>
+        {
+            if (!Guid.TryParse(id, out var reservationId))
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Podany identyfikator rezerwacji jest nieprawidłowy." });
+
+            var newStatus = req.Status?.Trim();
+            if (string.IsNullOrWhiteSpace(newStatus) || !AllowedUpdateStatuses.Contains(newStatus))
+                return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Parametr status musi mieć wartość 'completed' lub 'no_show'." });
+
+            try
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+
+                string? currentStatus;
+                await using (var cmd = new NpgsqlCommand("SELECT status FROM reservations WHERE id = @id", connection))
+                {
+                    cmd.Parameters.AddWithValue("id", reservationId);
+                    currentStatus = (await cmd.ExecuteScalarAsync()) as string;
+                }
+
+                if (currentStatus is null)
+                    return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+
+                if (currentStatus == newStatus)
+                    return Results.Ok(new { id = reservationId, status = newStatus });
+
+                if (currentStatus != "confirmed")
+                    return Results.Conflict(new { code = "INVALID_STATE", error = $"Nie można zmienić statusu rezerwacji ze stanu '{currentStatus}' na '{newStatus}'." });
+
+                await using (var cmd = new NpgsqlCommand("UPDATE reservations SET status = @status WHERE id = @id", connection))
+                {
+                    cmd.Parameters.AddWithValue("status", newStatus);
+                    cmd.Parameters.AddWithValue("id", reservationId);
+                    await cmd.ExecuteNonQueryAsync();
+                }
+
+                return Results.Ok(new { id = reservationId, status = newStatus });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(ex);
+                return Results.Json(
+                    new { code = "INTERNAL_ERROR", error = "Wystąpił nieoczekiwany błąd serwera." },
+                    statusCode: StatusCodes.Status500InternalServerError
+                );
+            }
+        });
+
+
     }
+    
 
     private static int ToMinutes(TimeOnly time) => time.Hour * 60 + time.Minute;
 
@@ -345,6 +779,71 @@ public static class ReservationsEndpoints
         voucherCode = string.IsNullOrWhiteSpace(req.VoucherCode) ? null : req.VoucherCode.Trim();
         if (voucherCode is not null && voucherCode.Length > 50)
             return ("VALIDATION_ERROR", "Kod vouchera może mieć maksymalnie 50 znaków.");
+
+        return null;
+    }
+
+    private static readonly string[] AllowedStatuses = ["confirmed", "completed", "cancelled", "no_show"];
+    private static readonly string[] AllowedUpdateStatuses = ["completed", "no_show"];
+
+    private static string? ValidateListReservations(
+        string? date,
+        int? clientId,
+        string? status,
+        out DateOnly? parsedDate,
+        out string? normalizedStatus)
+    {
+        parsedDate = null;
+        normalizedStatus = null;
+
+        if (!string.IsNullOrWhiteSpace(date))
+        {
+            if (!DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
+                return "Parametr date musi mieć format RRRR-MM-DD.";
+
+            parsedDate = d;
+        }
+
+        if (clientId is <= 0)
+            return "Parametr clientId musi być większy od zera.";
+
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            var trimmed = status.Trim();
+            if (!AllowedStatuses.Contains(trimmed))
+                return "Parametr status musi mieć jedną z wartości: confirmed, completed, cancelled, no_show.";
+
+            normalizedStatus = trimmed;
+        }
+
+        return null;
+    }
+
+    private static string? ValidateRescheduleReservation(
+        RescheduleReservationRequest req,
+        out DateOnly parsedDate,
+        out TimeOnly parsedTime)
+    {
+        parsedDate = default;
+        parsedTime = default;
+
+        if (string.IsNullOrWhiteSpace(req.Date)
+            || !DateOnly.TryParseExact(req.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsedDate))
+            return "Parametr date musi mieć format RRRR-MM-DD.";
+
+        if (string.IsNullOrWhiteSpace(req.Time)
+            || !TimeOnly.TryParseExact(req.Time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsedTime)
+            || parsedTime.Minute % 30 != 0)
+            return "Parametr time musi mieć format HH:MM w siatce co 30 minut.";
+
+        if (parsedDate.ToDateTime(parsedTime) <= DateTime.Now)
+            return "Nowy termin wizyty musi być w przyszłości.";
+
+        if (req.EmployeeId is <= 0)
+            return "Parametr employeeId musi być większy od zera.";
+
+        if (req.RoomId is <= 0)
+            return "Parametr roomId musi być większy od zera.";
 
         return null;
     }
