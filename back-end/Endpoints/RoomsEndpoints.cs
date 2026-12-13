@@ -66,7 +66,23 @@ public static class RoomsEndpoints
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
 
-                // TODO: sprawdzić, czy w podanym dniu istnieją aktywne rezerwacje w tym gabinecie (409 CLOSURE_CONFLICT)
+                // sprawdzenie, czy w podanym dniu istnieją aktywne rezerwacje w tym gabinecie
+                var activeReservationSql = @"
+                    SELECT 1
+                    FROM reservations
+                    WHERE room_id = @roomId
+                    AND reservation_date = @closedDate
+                    AND status = 'confirmed'
+                    LIMIT 1";
+
+                await using (var checkCmd = new NpgsqlCommand(activeReservationSql, connection))
+                {
+                    checkCmd.Parameters.AddWithValue("roomId", id);
+                    checkCmd.Parameters.AddWithValue("closedDate", closedDate);
+
+                    if (await checkCmd.ExecuteScalarAsync() is not null)
+                        return Results.Conflict(new { code = "CLOSURE_CONFLICT", error = $"Nie można zablokować gabinetu o ID {id} w dniu {closedDate:yyyy-MM-dd}, ponieważ istnieją aktywne rezerwacje." });
+                }
 
                 // zapytanie sql
                 var sql = @"
