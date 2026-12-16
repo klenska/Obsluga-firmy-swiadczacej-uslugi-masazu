@@ -2,6 +2,11 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
 using BackEnd.Endpoints;
 using BackEnd.Swagger;
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi;
+using BackEnd.Auth;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddEndpointsApiExplorer();
@@ -19,7 +24,94 @@ builder.Services.AddSwaggerGen(options =>
     options.ParameterFilter<ReservationsParameterFilter>();
     options.SchemaFilter<CreateClientRequestSchemaFilter>();
     options.ParameterFilter<ReportsParameterFilter>();
+    // przycisk "Authorize" (Bearer JWT) w Swagger UI
+    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT",
+        In = ParameterLocation.Header,
+        Description = "Wklej sam token JWT z POST /api/auth/login (bez słowa Bearer)."
+    });
+
+    options.AddSecurityRequirement(document => new OpenApiSecurityRequirement
+    {
+        [new OpenApiSecuritySchemeReference("Bearer", document)] = []
+    });
 });
+
+// konfiguracja uwierzytelniania JWT
+var jwtSection = builder.Configuration.GetSection("Jwt");
+var jwtSecret = jwtSection["Secret"] ?? throw new InvalidOperationException("Brak konfiguracji Jwt:Secret.");
+var jwtIssuer = jwtSection["Issuer"] ?? "MasuMasuSPA";
+var jwtAudience = jwtSection["Audience"] ?? "MasuMasuSPA.Api";
+
+builder.Services.AddSingleton<JwtTokenService>();
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        // zachowanie oryginalnych nazw claimów z tokenu (sub, role, scope, partnerId)
+        options.MapInboundClaims = false;
+
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = jwtIssuer,
+            ValidateAudience = true,
+            ValidAudience = jwtAudience,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret)),
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.Zero,
+            NameClaimType = "sub",
+            RoleClaimType = "role"
+        };
+
+        options.Events = new JwtBearerEvents
+        {
+            OnAuthenticationFailed = context =>
+            {
+                context.HttpContext.Items["AuthError"] = context.Exception is SecurityTokenExpiredException
+                    ? "Token wygasł."
+                    : "Token jest nieprawidłowy.";
+                return Task.CompletedTask;
+            },
+            OnChallenge = async context =>
+            {
+                context.HandleResponse();
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                context.Response.Headers.WWWAuthenticate = "Bearer";
+                context.Response.ContentType = "application/json";
+
+                var errorMessage = context.HttpContext.Items["AuthError"] as string
+                    ?? "Wymagane uwierzytelnienie. Podaj ważny token Bearer.";
+
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    code = "UNAUTHENTICATED",
+                    error = errorMessage
+                });
+            },
+            OnForbidden = async context =>
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                context.Response.ContentType = "application/json";
+
+                var isInternal = context.Request.Path.StartsWithSegments("/internal");
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    code = isInternal ? "INSUFFICIENT_SCOPE" : "FORBIDDEN_ROLE",
+                    error = isInternal
+                        ? "Token nie posiada wymaganego zakresu uprawnień."
+                        : "Brak uprawnień do wykonania tej operacji."
+                });
+            }
+        };
+    });
+
+builder.Services.AddAuthorization();
 
 // limit żądań (429 TOO_MANY_REQUESTS)
 builder.Services.AddRateLimiter(options =>
@@ -45,6 +137,15 @@ builder.Services.AddRateLimiter(options =>
                 Window = TimeSpan.FromMinutes(1),
                 QueueLimit = 0
             }));
+    options.AddPolicy("auth-login", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 10,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            }));
 });
 
 var app = builder.Build();
@@ -54,6 +155,8 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
 
 // obsługa niepoprawnej składni JSON lub błędnego typu pola w body (400 INVALID_JSON)
 app.Use(async (context, next) =>
@@ -85,6 +188,7 @@ app.MapAvailabilityEndpoints();
 app.MapReservationsEndpoints();
 app.MapClientsEndpoints();
 app.MapReportsEndpoints();
+app.MapAuthEndpoints();
 
 app.Run();
 

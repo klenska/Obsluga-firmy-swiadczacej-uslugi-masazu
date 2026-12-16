@@ -69,6 +69,24 @@ CREATE TABLE clients (
     CONSTRAINT clients_contact_check CHECK (email IS NOT NULL OR phone IS NOT NULL)
 );
 
+-- KONTA UŻYTKOWNIKÓW (Logowanie)
+
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role VARCHAR(20) NOT NULL
+        CHECK (role IN ('client', 'reception', 'owner')),
+    client_id INT UNIQUE REFERENCES clients(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    -- Klient musi mieć powiązaną kartotekę, a recepcja i właściciel nie mogą jej mieć
+    CONSTRAINT users_client_role_check CHECK (
+        (role = 'client' AND client_id IS NOT NULL)
+        OR (role IN ('reception', 'owner') AND client_id IS NULL)
+    )
+);
+
 -- REZERWACJE
 
 CREATE TABLE reservations (
@@ -154,6 +172,30 @@ INSERT INTO clients (name, email, phone) VALUES
 ('Katarzyna Wiśniewska', 'katarzyna.wisniewska@example.com', '+48 600 100 200'),
 ('Marek Zieliński', 'marek.zielinski@example.com', NULL),
 ('Ewa Dąbrowska', NULL, '+48 500 300 400');
+
+-- Testowe konta do logowania (hasła zapisane jako skrót PBKDF2-SHA256)
+-- Klient:     katarzyna.wisniewska@example.com / Klient123!
+-- Recepcja:   recepcja@masumasu.pl             / Recepcja123!
+-- Właściciel: wlasciciel@masumasu.pl           / Wlasciciel123!
+INSERT INTO users (email, password_hash, role, client_id) VALUES
+(
+    'katarzyna.wisniewska@example.com',
+    'pbkdf2-sha256$100000$QAN4p8eqDJIuCw7oh0B04A==$J9xoHWEIxTuuoyI6dkdcGpDPtEAGnkmuKhPc9fqe5Vs=',
+    'client',
+    1
+),
+(
+    'recepcja@masumasu.pl',
+    'pbkdf2-sha256$100000$BLXfBmC49pYPtyoUfkipRw==$9lnh6+GvpZuTlBbI2FY8rIKfHqK9wPRGfHgDAwilvEg=',
+    'reception',
+    NULL
+),
+(
+    'wlasciciel@masumasu.pl',
+    'pbkdf2-sha256$100000$jM72pZC3yPKchBdIssniFg==$KDBxgpUIiUcGIg7DfErYUhYnYyvW6cpbkdYggT9T8do=',
+    'owner',
+    NULL
+);
 
 -- Przykładowe rezerwacje
 INSERT INTO reservations (
