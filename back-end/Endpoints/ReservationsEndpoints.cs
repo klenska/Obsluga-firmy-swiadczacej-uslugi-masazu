@@ -1,6 +1,7 @@
 using System.Globalization;
 using BackEnd.Models;
 using Npgsql;
+using System.Security.Claims;
 namespace BackEnd.Endpoints;
 
 public static class ReservationsEndpoints
@@ -11,9 +12,32 @@ public static class ReservationsEndpoints
         var group = app.MapGroup("/api/reservations").WithTags("Reservations");
 
         // ZT-01 POST /api/reservations - utworzenie rezerwacji
-        // TODO: dodać wymóg autoryzacji (role client, reception) oraz pobierać clientId i source z tokenu JWT
-        group.MapPost("", async (CreateReservationRequest req) =>
+        group.MapPost("", async (CreateReservationRequest req, ClaimsPrincipal user) =>
         {
+            int effectiveClientId;
+            if (user.IsInRole("client"))
+            {
+                if (!TryGetTokenClientId(user, out var tokenClientId))
+                    return Results.Json(
+                        new { code = "FORBIDDEN_RESOURCE", error = "Konto klienta nie jest powiązane z kartoteką." },
+                        statusCode: StatusCodes.Status403Forbidden
+                    );
+
+                if (req.ClientId.HasValue && req.ClientId.Value != tokenClientId)
+                    return Results.Json(
+                        new { code = "FORBIDDEN_RESOURCE", error = "Możesz tworzyć rezerwacje wyłącznie dla siebie." },
+                        statusCode: StatusCodes.Status403Forbidden
+                    );
+
+                effectiveClientId = tokenClientId;
+            }
+            else
+            {
+                if (req.ClientId is null or <= 0)
+                    return Results.BadRequest(new { code = "INVALID_CLIENT", error = "Podano nieprawidłowy identyfikator klienta." });
+
+                effectiveClientId = req.ClientId.Value;
+            }
             var validationError = ValidateCreateReservation(req, out var parsedDate, out var parsedTime, out var voucherCode);
             if (validationError is not null)
                 return Results.BadRequest(new { code = validationError.Value.Code, error = validationError.Value.Error });
@@ -26,9 +50,9 @@ public static class ReservationsEndpoints
                 // sprawdzenie, czy klient istnieje
                 await using (var cmd = new NpgsqlCommand("SELECT 1 FROM clients WHERE id = @clientId", connection))
                 {
-                    cmd.Parameters.AddWithValue("clientId", req.ClientId);
+                    cmd.Parameters.AddWithValue("clientId", effectiveClientId);
                     if (await cmd.ExecuteScalarAsync() is null)
-                        return Results.BadRequest(new { code = "INVALID_CLIENT", error = $"Klient o ID {req.ClientId} nie istnieje." });
+                        return Results.BadRequest(new { code = "INVALID_CLIENT", error = $"Klient o ID {effectiveClientId} nie istnieje." });
                 }
 
                 // pobranie danych usługi (czas, cena, uprawnieni masażyści i gabinety)
@@ -240,7 +264,7 @@ public static class ReservationsEndpoints
                     cmd.Parameters.AddWithValue("serviceId", req.ServiceId);
                     cmd.Parameters.AddWithValue("employeeId", selectedEmployee.Id);
                     cmd.Parameters.AddWithValue("roomId", selectedRoomId);
-                    cmd.Parameters.AddWithValue("clientId", req.ClientId);
+                    cmd.Parameters.AddWithValue("clientId", effectiveClientId);
                     cmd.Parameters.AddWithValue("date", parsedDate);
                     cmd.Parameters.AddWithValue("startTime", parsedTime);
                     cmd.Parameters.AddWithValue("duration", durationMinutes);
@@ -281,16 +305,31 @@ public static class ReservationsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ClientOrReception");
 
         // ZT-02 GET /api/reservations - lista rezerwacji z filtrami
-        // TODO: dodać wymóg autoryzacji (client: własne, reception/owner: wszystkie)
-        group.MapGet("", async (string? date, int? clientId, string? status) =>
+        group.MapGet("", async (string? date, int? clientId, string? status, ClaimsPrincipal user) =>
         {
             var validationError = ValidateListReservations(date, clientId, status, out var parsedDate, out var normalizedStatus);
             if (validationError is not null)
                 return Results.BadRequest(new { code = "VALIDATION_ERROR", error = validationError });
+            int? effectiveClientId = clientId;
+            if (user.IsInRole("client"))
+            {
+                if (!TryGetTokenClientId(user, out var tokenClientId))
+                    return Results.Json(
+                        new { code = "FORBIDDEN_RESOURCE", error = "Konto klienta nie jest powiązane z kartoteką." },
+                        statusCode: StatusCodes.Status403Forbidden
+                    );
 
+                if (clientId.HasValue && clientId.Value != tokenClientId)
+                    return Results.Json(
+                        new { code = "FORBIDDEN_RESOURCE", error = "Możesz przeglądać tylko własne rezerwacje." },
+                        statusCode: StatusCodes.Status403Forbidden
+                    );
+
+                effectiveClientId = tokenClientId;
+            }
             try
             {
                 await using var connection = new NpgsqlConnection(connectionString);
@@ -305,10 +344,10 @@ public static class ReservationsEndpoints
                     cmd.Parameters.AddWithValue("date", parsedDate.Value);
                 }
 
-                if (clientId.HasValue)
+                if (effectiveClientId.HasValue)
                 {
                     conditions.Add("client_id = @clientId");
-                    cmd.Parameters.AddWithValue("clientId", clientId.Value);
+                    cmd.Parameters.AddWithValue("clientId", effectiveClientId.Value);
                 }
 
                 if (normalizedStatus is not null)
@@ -351,11 +390,10 @@ public static class ReservationsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ClientReceptionOrOwner");
 
         // ZT-03 GET /api/reservations/{id} - szczegóły rezerwacji
-        // TODO: dodać wymóg autoryzacji (client: wyłącznie własna -> 403 FORBIDDEN_RESOURCE, reception/owner: wszystkie)
-        group.MapGet("/{id}", async (string id) =>
+        group.MapGet("/{id}", async (string id, ClaimsPrincipal user) =>
         {
             if (!Guid.TryParse(id, out var reservationId))
                 return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Podany identyfikator rezerwacji jest nieprawidłowy." });
@@ -379,6 +417,16 @@ public static class ReservationsEndpoints
 
                 if (!await reader.ReadAsync())
                     return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+
+                var reservationClientId = reader.GetInt32(3);
+                if (user.IsInRole("client"))
+                {
+                    if (!TryGetTokenClientId(user, out var tokenClientId) || reservationClientId != tokenClientId)
+                        return Results.Json(
+                            new { code = "FORBIDDEN_RESOURCE", error = "Możesz przeglądać tylko własne rezerwacje." },
+                            statusCode: StatusCodes.Status403Forbidden
+                        );
+                }
 
                 var priceGr = reader.GetInt32(9);
                 var discountGr = reader.GetInt32(10);
@@ -410,10 +458,9 @@ public static class ReservationsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ClientReceptionOrOwner");
 
         // ZT-04 PATCH /api/reservations/{id} - przełożenie wizyty
-        // TODO: dodać wymóg autoryzacji (rola reception)
         group.MapPatch("/{id}", async (string id, RescheduleReservationRequest req) =>
         {
             if (!Guid.TryParse(id, out var reservationId))
@@ -615,11 +662,10 @@ public static class ReservationsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
 
         // ZT-05 DELETE /api/reservations/{id} - anulowanie rezerwacji
-        // TODO: dodać wymóg autoryzacji (client: własna i >= 24h przed -> 409 CANCELLATION_TOO_LATE, reception: bez limitu)
-        group.MapDelete("/{id}", async (string id) =>
+        group.MapDelete("/{id}", async (string id, ClaimsPrincipal user) =>
         {
             if (!Guid.TryParse(id, out var reservationId))
                 return Results.BadRequest(new { code = "VALIDATION_ERROR", error = "Podany identyfikator rezerwacji jest nieprawidłowy." });
@@ -629,21 +675,49 @@ public static class ReservationsEndpoints
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
 
-                string? currentStatus;
-                await using (var cmd = new NpgsqlCommand("SELECT status FROM reservations WHERE id = @id", connection))
+                string currentStatus;
+                int reservationClientId;
+                DateOnly reservationDate;
+                TimeOnly startTime;
+
+                await using (var cmd = new NpgsqlCommand(
+                    "SELECT status, client_id, reservation_date, start_time FROM reservations WHERE id = @id",
+                    connection))
                 {
                     cmd.Parameters.AddWithValue("id", reservationId);
-                    currentStatus = (await cmd.ExecuteScalarAsync()) as string;
+                    await using var reader = await cmd.ExecuteReaderAsync();
+
+                    if (!await reader.ReadAsync())
+                        return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+
+                    currentStatus = reader.GetString(0);
+                    reservationClientId = reader.GetInt32(1);
+                    reservationDate = reader.GetFieldValue<DateOnly>(2);
+                    startTime = reader.GetFieldValue<TimeOnly>(3);
                 }
 
-                if (currentStatus is null)
-                    return Results.NotFound(new { code = "RESERVATION_NOT_FOUND", error = $"Rezerwacja o ID {reservationId} nie istnieje." });
+                if (user.IsInRole("client"))
+                {
+                    if (!TryGetTokenClientId(user, out var tokenClientId) || reservationClientId != tokenClientId)
+                        return Results.Json(
+                            new { code = "FORBIDDEN_RESOURCE", error = "Możesz anulować tylko własne rezerwacje." },
+                            statusCode: StatusCodes.Status403Forbidden
+                        );
+                }
 
                 if (currentStatus == "cancelled")
                     return Results.Ok(new { id = reservationId, status = "cancelled" });
 
                 if (currentStatus != "confirmed")
                     return Results.Conflict(new { code = "INVALID_STATE", error = "Nie można anulować wizyty, która została już wykonana lub oznaczona jako nieobecność." });
+
+                // reguł 24h dla klienta
+                if (user.IsInRole("client") && reservationDate.ToDateTime(startTime) < DateTime.Now.AddHours(24))
+                    return Results.Conflict(new
+                    {
+                        code = "CANCELLATION_TOO_LATE",
+                        error = "Klient może anulować rezerwację najpóźniej na 24 godziny przed wizytą."
+                    });
 
                 await using (var cmd = new NpgsqlCommand("UPDATE reservations SET status = 'cancelled' WHERE id = @id", connection))
                 {
@@ -661,10 +735,9 @@ public static class ReservationsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ClientOrReception");
 
         // ZT-06 PUT /api/reservations/{id}/status - oznaczenie wizyty jako wykonanej lub nieobecności
-        // TODO: dodać wymóg autoryzacji (rola reception)
         group.MapPut("/{id}/status", async (string id, UpdateReservationStatusRequest req) =>
         {
             if (!Guid.TryParse(id, out var reservationId))
@@ -712,7 +785,7 @@ public static class ReservationsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
 
 
     }
@@ -722,6 +795,9 @@ public static class ReservationsEndpoints
 
     private static bool Overlaps(int startA, int endA, int startB, int endB) =>
         startA < endB && startB < endA;
+
+    private static bool TryGetTokenClientId(ClaimsPrincipal user, out int clientId) =>
+        int.TryParse(user.FindFirst("sub")?.Value, out clientId) && clientId > 0;
 
     private record WorkingEmployee(
         int Id,
@@ -750,9 +826,6 @@ public static class ReservationsEndpoints
 
         if (req.ServiceId <= 0)
             return ("VALIDATION_ERROR", "Parametr serviceId musi być większy od zera.");
-
-        if (req.ClientId <= 0)
-            return ("INVALID_CLIENT", "Podano nieprawidłowy identyfikator klienta.");
 
         if (req.EmployeeId is <= 0)
             return ("VALIDATION_ERROR", "Parametr employeeId musi być większy od zera.");

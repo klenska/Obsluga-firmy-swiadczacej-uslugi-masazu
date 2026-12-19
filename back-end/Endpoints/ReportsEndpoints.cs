@@ -8,10 +8,11 @@ public static class ReportsEndpoints
     public static void MapReportsEndpoints(this WebApplication app)
     {
         var connectionString = app.Configuration.GetConnectionString("DefaultConnection");
-        var group = app.MapGroup("/api/reports").WithTags("Reports");
+        var group = app.MapGroup("/api/reports")
+            .WithTags("Reports")
+            .RequireAuthorization("OwnerOnly");
 
         // ZT-14 GET /api/reports/summary - zestawienie czasu pracy masażystów i przychodów
-        // TODO: dodać wymóg autoryzacji (rola owner)
         group.MapGet("/summary", async ([Required] string? from, [Required] string? to) =>
         {
             if (!TryParseDateRange(from, to, out var parsedFrom, out var parsedTo))

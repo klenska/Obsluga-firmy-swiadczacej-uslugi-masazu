@@ -14,7 +14,10 @@ public class CreateReservationRequestSchemaFilter : ISchemaFilter
             serviceId.Minimum = "1";
 
         if (root.Properties.TryGetValue("clientId", out var clientIdProp) && clientIdProp is OpenApiSchema clientId)
+        {
             clientId.Minimum = "1";
+            clientId.Description = "Wymagany dla roli reception. Dla roli client opcjonalny - pobierany z tokenu (nie można wskazać innego klienta).";
+        }
 
         if (root.Properties.TryGetValue("date", out var dateProp) && dateProp is OpenApiSchema date)
         {

@@ -111,7 +111,14 @@ builder.Services
         };
     });
 
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("ReceptionOnly", policy => policy.RequireRole("reception"));
+    options.AddPolicy("OwnerOnly", policy => policy.RequireRole("owner"));
+    options.AddPolicy("ReceptionOrOwner", policy => policy.RequireRole("reception", "owner"));
+    options.AddPolicy("ClientOrReception", policy => policy.RequireRole("client", "reception"));
+    options.AddPolicy("ClientReceptionOrOwner", policy => policy.RequireRole("client", "reception", "owner"));
+});
 
 // limit żądań (429 TOO_MANY_REQUESTS)
 builder.Services.AddRateLimiter(options =>

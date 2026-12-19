@@ -17,10 +17,11 @@ public static class ClientsEndpoints
     public static void MapClientsEndpoints(this WebApplication app)
     {
         var connectionString = app.Configuration.GetConnectionString("DefaultConnection");
-        var group = app.MapGroup("/api/clients").WithTags("Clients");
+        var group = app.MapGroup("/api/clients")
+            .WithTags("Clients")
+            .RequireAuthorization("ReceptionOnly");
 
         // ZT-12 GET /api/clients - wyszukiwanie klientów po nazwie
-        // TODO: dodać wymóg autoryzacji (rola reception)
         group.MapGet("", async ([Required] string? name) =>
         {
             if (string.IsNullOrWhiteSpace(name))
@@ -72,7 +73,6 @@ public static class ClientsEndpoints
         });
 
         // ZT-13 POST /api/clients - dodanie klienta do kartoteki
-        // TODO: dodać wymóg autoryzacji (rola reception)
         group.MapPost("", async (CreateClientRequest req) =>
         {
             var validationError = ValidateCreateClient(req, out var normalizedName, out var normalizedEmail, out var normalizedPhone);

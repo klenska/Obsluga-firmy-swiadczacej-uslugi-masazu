@@ -54,7 +54,6 @@ public static class RoomsEndpoints
         }).RequireRateLimiting("public-get");
 
         // ZT-10 POST /api/rooms/{id}/closures - endpoint do zablokowania gabinetu
-        // TODO: dodać wymóg autoryzacji (rola reception) po wdrożeniu JWT
         group.MapPost("/{id:int}/closures", async (int id, RoomClosureRequest req) =>
         {
             var validationError = ValidateDate(req.Date, disallowPast: true, out var closedDate);
@@ -117,10 +116,9 @@ public static class RoomsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
 
         // ZT-11 DELETE /api/rooms/{id}/closures/{date} - endpoint do odblokowania gabinetu
-        // TODO: dodać wymóg autoryzacji (rola reception) po wdrożeniu JWT
 
         group.MapDelete("/{id:int}/closures/{date}", async (int id, string date) =>
         {
@@ -168,7 +166,7 @@ public static class RoomsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
 
     }
 
