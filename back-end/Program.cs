@@ -24,6 +24,7 @@ builder.Services.AddSwaggerGen(options =>
     options.ParameterFilter<ReservationsParameterFilter>();
     options.SchemaFilter<CreateClientRequestSchemaFilter>();
     options.ParameterFilter<ReportsParameterFilter>();
+    options.SchemaFilter<CreatePartnerReservationRequestSchemaFilter>();
     // przycisk "Authorize" (Bearer JWT) w Swagger UI
     options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
@@ -118,6 +119,7 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy("ReceptionOrOwner", policy => policy.RequireRole("reception", "owner"));
     options.AddPolicy("ClientOrReception", policy => policy.RequireRole("client", "reception"));
     options.AddPolicy("ClientReceptionOrOwner", policy => policy.RequireRole("client", "reception", "owner"));
+    options.AddPolicy("PartnerOnly", policy => policy.RequireRole("partner"));
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)
@@ -196,6 +198,7 @@ app.MapReservationsEndpoints();
 app.MapClientsEndpoints();
 app.MapReportsEndpoints();
 app.MapAuthEndpoints();
+app.MapPartnerReservationsEndpoints();
 
 app.Run();
 
