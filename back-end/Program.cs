@@ -120,6 +120,11 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy("ClientOrReception", policy => policy.RequireRole("client", "reception"));
     options.AddPolicy("ClientReceptionOrOwner", policy => policy.RequireRole("client", "reception", "owner"));
     options.AddPolicy("PartnerOnly", policy => policy.RequireRole("partner"));
+    options.AddPolicy("HealthReadScope", policy =>
+        policy.RequireAssertion(context =>
+            context.User.FindAll("scope")
+                .SelectMany(c => c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                .Contains("health:read")));
 });
 
 // limit żądań (429 TOO_MANY_REQUESTS)
@@ -199,6 +204,7 @@ app.MapClientsEndpoints();
 app.MapReportsEndpoints();
 app.MapAuthEndpoints();
 app.MapPartnerReservationsEndpoints();
+app.MapInternalEndpoints();
 
 app.Run();
 
