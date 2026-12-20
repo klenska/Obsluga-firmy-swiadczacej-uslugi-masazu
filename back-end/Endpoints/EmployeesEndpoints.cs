@@ -154,7 +154,7 @@ public static class EmployeesEndpoints{
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
     }
 
     // metoda walidująca

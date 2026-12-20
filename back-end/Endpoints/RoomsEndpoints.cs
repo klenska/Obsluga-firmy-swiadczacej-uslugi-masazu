@@ -54,7 +54,6 @@ public static class RoomsEndpoints
         }).RequireRateLimiting("public-get");
 
         // ZT-10 POST /api/rooms/{id}/closures - endpoint do zablokowania gabinetu
-        // TODO: dodać wymóg autoryzacji (rola reception) po wdrożeniu JWT
         group.MapPost("/{id:int}/closures", async (int id, RoomClosureRequest req) =>
         {
             var validationError = ValidateDate(req.Date, disallowPast: true, out var closedDate);
@@ -66,7 +65,23 @@ public static class RoomsEndpoints
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
 
-                // TODO: sprawdzić, czy w podanym dniu istnieją aktywne rezerwacje w tym gabinecie (409 CLOSURE_CONFLICT)
+                // sprawdzenie, czy w podanym dniu istnieją aktywne rezerwacje w tym gabinecie
+                var activeReservationSql = @"
+                    SELECT 1
+                    FROM reservations
+                    WHERE room_id = @roomId
+                    AND reservation_date = @closedDate
+                    AND status = 'confirmed'
+                    LIMIT 1";
+
+                await using (var checkCmd = new NpgsqlCommand(activeReservationSql, connection))
+                {
+                    checkCmd.Parameters.AddWithValue("roomId", id);
+                    checkCmd.Parameters.AddWithValue("closedDate", closedDate);
+
+                    if (await checkCmd.ExecuteScalarAsync() is not null)
+                        return Results.Conflict(new { code = "CLOSURE_CONFLICT", error = $"Nie można zablokować gabinetu o ID {id} w dniu {closedDate:yyyy-MM-dd}, ponieważ istnieją aktywne rezerwacje." });
+                }
 
                 // zapytanie sql
                 var sql = @"
@@ -101,10 +116,9 @@ public static class RoomsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
 
         // ZT-11 DELETE /api/rooms/{id}/closures/{date} - endpoint do odblokowania gabinetu
-        // TODO: dodać wymóg autoryzacji (rola reception) po wdrożeniu JWT
 
         group.MapDelete("/{id:int}/closures/{date}", async (int id, string date) =>
         {
@@ -152,7 +166,7 @@ public static class RoomsEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOnly");
 
     }
 

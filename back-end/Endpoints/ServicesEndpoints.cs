@@ -141,7 +141,7 @@ public static class ServicesEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOrOwner");
 
         // ZT-08 PUT /api/services/{id} - endpoint do edycji usługi
 
@@ -232,7 +232,7 @@ public static class ServicesEndpoints
                     statusCode: StatusCodes.Status500InternalServerError
                 );
             }
-        });
+        }).RequireAuthorization("ReceptionOrOwner");
     }
 
     // pomocnicza funkcja walidująca (do POST i PUT)
